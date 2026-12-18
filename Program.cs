@@ -1,42 +1,62 @@
 global using System.Drawing;
 global using System.Windows.Forms;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 
 namespace PeekHoursIndicator;
 
 internal static class Program
 {
+    private const string ConfigFileName = "peak-hours.json";
+
     [STAThread]
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new IndicatorForm());
+
+        PeakSchedule schedule;
+        string configPath = Path.Combine(AppContext.BaseDirectory, ConfigFileName);
+        try
+        {
+            schedule = PeakSchedule.Load(configPath);
+        }
+        catch (InvalidDataException ex)
+        {
+            Environment.ExitCode = 1;
+            MessageBox.Show(
+                $"Не удалось загрузить настройки пиковых часов.\n\n{ex.Message}",
+                "Индикатор пиковых часов",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return;
+        }
+
+        Application.Run(new IndicatorForm(schedule));
     }
 }
 
 /// <summary>
 /// Круглый индикатор поверх всех окон.
 /// Зелёный — вне пиковых часов, красный — в пиковые часы.
-/// Пиковые часы заданы в UTC (см. peak hours.txt): 01:00–04:00 и 06:00–10:00.
+/// Пиковые часы заданы в UTC в peak-hours.json и не действуют по выходным.
+/// При наведении показывает диапазон текущего интервала и время до его окончания.
 /// </summary>
 internal sealed class IndicatorForm : Form
 {
-    // Пиковые диапазоны часов в UTC, полуинтервалы [Start, End).
-    private static readonly (int Start, int End)[] PeakRanges =
-    {
-        (1, 4),   // 01:00 – 04:00 UTC
-        (6, 10),  // 06:00 – 10:00 UTC
-    };
-
     private const double DiameterCm = 1.0; // диаметр кружка, см
 
+    private readonly PeakSchedule _schedule;
     private readonly System.Windows.Forms.Timer _timer;
+    private readonly ToolTip _toolTip;
     private Color _color = Color.Green;
+    private string _hintText = string.Empty;
     private bool _dragging;
     private Point _dragOffset;
 
-    internal IndicatorForm()
+    internal IndicatorForm(PeakSchedule schedule)
     {
+        _schedule = schedule;
+
         // Реальный физический размер 1 см с учётом DPI монитора.
         int diameterPx = (int)Math.Round(DiameterCm * DeviceDpi / 2.54);
 
@@ -63,20 +83,81 @@ internal sealed class IndicatorForm : Form
         exitMenu.Items.Add("Выход", null, (_, _) => Close());
         ContextMenuStrip = exitMenu;
 
-        _timer = new System.Windows.Forms.Timer { Interval = 60000 };
-        _timer.Tick += (_, _) => UpdateColor();
+        _toolTip = new ToolTip
+        {
+            InitialDelay = 300,
+            ReshowDelay = 100,
+            AutoPopDelay = int.MaxValue,
+            ShowAlways = true,
+        };
+
+        // Проверяем состояние чаще, чтобы цвет и подсказка менялись
+        // сразу после перехода на следующий интервал.
+        _timer = new System.Windows.Forms.Timer { Interval = 1000 };
+        _timer.Tick += (_, _) => UpdateState();
         _timer.Start();
-        UpdateColor();
+        UpdateState();
     }
 
-    private void UpdateColor()
+    private void UpdateState()
     {
-        // Текущий час берём в UTC — пиковые диапазоны заданы в UTC,
-        // сравнение выполняется без перевода локального времени.
-        int hourUtc = DateTime.UtcNow.Hour;
-        bool isPeak = Array.Exists(PeakRanges, r => hourUtc >= r.Start && hourUtc < r.End);
-        _color = isPeak ? Color.Red : Color.Green;
-        Invalidate();
+        IndicatorState state = _schedule.GetState(DateTime.UtcNow);
+
+        Color color = state.Interval.IsPeak ? Color.Red : Color.Green;
+        if (_color != color)
+        {
+            _color = color;
+            Invalidate();
+        }
+
+        string hint = FormatHint(state);
+        if (_hintText != hint)
+        {
+            _hintText = hint;
+            _toolTip.SetToolTip(this, hint);
+        }
+    }
+
+    internal static string FormatHint(IndicatorState state)
+    {
+        TimeInterval interval = state.Interval;
+        string kind = interval.IsPeak ? "Пиковые часы" : "Вне пиковых часов";
+
+        // Длинный зелёный интервал захватывает выходные, поэтому для него
+        // показываем дни недели — иначе диапазон 10:00–01:00 вводил бы в заблуждение.
+        string range = interval.EndUtc - interval.StartUtc >= TimeSpan.FromDays(1)
+            ? $"{FormatDay(interval.StartUtc.DayOfWeek)} {FormatClock(interval.StartUtc)} – " +
+              $"{FormatDay(interval.EndUtc.DayOfWeek)} {FormatClock(interval.EndUtc)} UTC"
+            : $"{FormatClock(interval.StartUtc)}–{FormatClock(interval.EndUtc)} UTC";
+
+        string remaining = $"{state.RemainingMinutes / 60:00}:{state.RemainingMinutes % 60:00}";
+        return $"{kind}: {range}\nОсталось: {remaining}";
+    }
+
+    private static string FormatClock(DateTime value) =>
+        value.ToString("HH:mm", CultureInfo.InvariantCulture);
+
+    private static string FormatDay(DayOfWeek day) => day switch
+    {
+        DayOfWeek.Monday => "пн",
+        DayOfWeek.Tuesday => "вт",
+        DayOfWeek.Wednesday => "ср",
+        DayOfWeek.Thursday => "чт",
+        DayOfWeek.Friday => "пт",
+        DayOfWeek.Saturday => "сб",
+        DayOfWeek.Sunday => "вс",
+        _ => string.Empty,
+    };
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _timer.Dispose();
+            _toolTip.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -95,6 +176,7 @@ internal sealed class IndicatorForm : Form
         base.OnMouseDown(e);
         if (e.Button == MouseButtons.Left)
         {
+            _toolTip.Hide(this);
             _dragging = true;
             _dragOffset = e.Location;
         }
